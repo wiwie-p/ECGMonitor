@@ -25,7 +25,7 @@ class EcgView @JvmOverloads constructor(
     private companion object {
         const val COLS = 128
         const val ROWS = 54
-        const val SWEEP_MS = 2000L
+        const val SAMPLES_PER_COLUMN = 2
         const val ADC_FULL_SCALE = 4095
         const val WAVE_INIT_CENTER = 2048
         const val WAVE_INIT_SPAN = 992
@@ -57,7 +57,7 @@ class EcgView @JvmOverloads constructor(
     private val colMin = IntArray(COLS) { -1 }
     private val colMax = IntArray(COLS) { -1 }
     private var cursorX = 0
-    private var sweepStartMs = 0L
+    private var colSamples = 0
     private var curMin = 0
     private var curMax = 0
     private var curHas = false
@@ -80,7 +80,7 @@ class EcgView @JvmOverloads constructor(
                 colMax[i] = -1
             }
             cursorX = 0
-            sweepStartMs = 0L
+            colSamples = 0
             curHas = false
             prevRow = -1
             waveMin = WAVE_INIT_CENTER - WAVE_INIT_SPAN / 2
@@ -99,26 +99,6 @@ class EcgView @JvmOverloads constructor(
             leadOff = false
             val signalOk = value > 16 && value < ADC_FULL_SCALE - 16
 
-            if (sweepStartMs == 0L) {
-                sweepStartMs = nowMs
-            }
-
-            // Close any finished sweep before mapping this sample with the new scale.
-            var target = (((nowMs - sweepStartMs) * COLS) / SWEEP_MS).toInt()
-            if (target >= COLS) {
-                while (cursorX < COLS) {
-                    commitColumn(cursorX)
-                    cursorX++
-                    curHas = false
-                }
-                finishSweep()
-                sweepStartMs = nowMs
-                cursorX = 0
-                prevRow = -1
-                curHas = false
-                target = 0
-            }
-
             // Adaptive scale: grow at once so this sample never clips.
             if (signalOk) {
                 if (value < sweepMin) sweepMin = value
@@ -133,16 +113,8 @@ class EcgView @JvmOverloads constructor(
 
             val row = rowFor(value)
 
-            // Advance the sweep cursor to the current time.
-            while (cursorX < target) {
-                commitColumn(cursorX)
-                clearColumn(cursorX + 1)
-                clearColumn(cursorX + 2)
-                cursorX++
-                curHas = false
-            }
-
-            // Accumulate this sample into the current column (min..max envelope).
+            // Accumulate into the current column (min..max envelope). The column
+            // starts from the previous sample so the trace stays continuous.
             if (!curHas) {
                 if (cursorX == 0 || prevRow < 0) {
                     curMin = row
@@ -157,6 +129,23 @@ class EcgView @JvmOverloads constructor(
                 if (row > curMax) curMax = row
             }
             prevRow = row
+            colSamples++
+
+            // Column is full: commit it, blank the two columns ahead of the
+            // cursor (erase bar), then move the cursor one column right.
+            if (colSamples >= SAMPLES_PER_COLUMN) {
+                commitColumn(cursorX)
+                clearColumn(cursorX + 1)
+                clearColumn(cursorX + 2)
+                cursorX++
+                if (cursorX >= COLS) {
+                    cursorX = 0
+                    finishSweep()
+                    prevRow = -1
+                }
+                curHas = false
+                colSamples = 0
+            }
         }
         postInvalidateThrottled(nowMs)
     }
