@@ -230,9 +230,10 @@ class EcgView @JvmOverloads constructor(
                 val mn = colMin[x]
                 val mx = colMax[x]
                 if (mn < 0 || mx < 0) continue
+                // mn is the smallest row (top), mx the largest row (bottom).
                 val left = x * colW
-                val top = mx * rowH
-                val bottom = (mn + 1) * rowH
+                val top = mn * rowH
+                val bottom = (mx + 1) * rowH
                 canvas.drawRect(left, top, left + colW, bottom, tracePaint)
             }
 
