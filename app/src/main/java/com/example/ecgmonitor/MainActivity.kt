@@ -23,10 +23,12 @@ import java.io.InputStream
 import java.util.UUID
 
 /**
- * Connects to the JDY-31 SPP module over classic Bluetooth (RFCOMM) and feeds
- * every received line to EcgView:
- *   "2048\r\n" -> ADC sample (0..4095)
- *   "!\r\n"    -> lead off
+ * Connects to the JDY-31 SPP module over classic Bluetooth (RFCOMM).
+ * Line protocol from the STM32:
+ *   "2048\r\n"   -> ADC sample (0..4095), drawn on the sweep
+ *   "!\r\n"      -> lead off
+ *   "#72,0\r\n"  -> HR (BPM, 0 = invalid) and alarm flag from the STM32
+ * The app never computes HR or decides alarms itself.
  */
 class MainActivity : Activity() {
 
@@ -35,6 +37,10 @@ class MainActivity : Activity() {
     private lateinit var statusText: TextView
     private lateinit var deviceList: ListView
     private lateinit var ecgView: EcgView
+    private lateinit var hrValue: TextView
+    private lateinit var alarmBanner: TextView
+    private lateinit var leadText: TextView
+    private lateinit var adcText: TextView
 
     private var btAdapter: BluetoothAdapter? = null
     private val devices = mutableListOf<BluetoothDevice>()
@@ -50,6 +56,19 @@ class MainActivity : Activity() {
     private var readerThread: Thread? = null
     private val ui = Handler(Looper.getMainLooper())
 
+    private var alarmActive = false
+    private var leadOffShown = false
+    private var lastAdcUiMs = 0L
+
+    private val alarmFlash = object : Runnable {
+        override fun run() {
+            if (!alarmActive) return
+            alarmBanner.visibility =
+                if (alarmBanner.visibility == View.VISIBLE) View.INVISIBLE else View.VISIBLE
+            ui.postDelayed(this, 400L)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
@@ -57,11 +76,15 @@ class MainActivity : Activity() {
         statusText = findViewById(R.id.statusText)
         deviceList = findViewById(R.id.deviceList)
         ecgView = findViewById(R.id.ecgView)
+        hrValue = findViewById(R.id.hrValue)
+        alarmBanner = findViewById(R.id.alarmBanner)
+        leadText = findViewById(R.id.leadText)
+        adcText = findViewById(R.id.adcText)
 
         listAdapter = object : ArrayAdapter<String>(this, android.R.layout.simple_list_item_1, deviceNames) {
             override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
                 val view = super.getView(position, convertView, parent) as TextView
-                view.setTextColor(Color.WHITE)
+                view.setTextColor(Color.parseColor("#212121"))
                 view.textSize = 15f
                 return view
             }
@@ -76,7 +99,7 @@ class MainActivity : Activity() {
         findViewById<Button>(R.id.refreshButton).setOnClickListener { refreshDevices() }
         findViewById<Button>(R.id.disconnectButton).setOnClickListener {
             disconnect()
-            statusText.text = "已断开"
+            onDisconnectedUi("已断开")
         }
 
         btAdapter = (getSystemService(BLUETOOTH_SERVICE) as? BluetoothManager)?.adapter
@@ -146,7 +169,8 @@ class MainActivity : Activity() {
     private fun connect(device: BluetoothDevice) {
         if (!hasConnectPermission()) return
         disconnect()
-        ecgView.reset()
+        resetMonitor()
+        deviceList.visibility = View.GONE
         statusText.text = "正在连接 ${device.address} ..."
 
         readerThread = Thread {
@@ -182,9 +206,9 @@ class MainActivity : Activity() {
                 readLoop(sock.inputStream)
             } catch (e: Exception) {
                 if (!connected) {
-                    ui.post { statusText.text = "连接失败：${e.message}" }
+                    ui.post { onDisconnectedUi("连接失败：${e.message}") }
                 } else if (running) {
-                    ui.post { statusText.text = "连接已断开：${e.message}" }
+                    ui.post { onDisconnectedUi("连接已断开：${e.message}") }
                 }
             } finally {
                 running = false
@@ -213,6 +237,26 @@ class MainActivity : Activity() {
         readerThread = null
     }
 
+    /** Must run on the UI thread. */
+    private fun onDisconnectedUi(message: String) {
+        statusText.text = message
+        deviceList.visibility = View.VISIBLE
+        resetMonitor()
+    }
+
+    private fun resetMonitor() {
+        hrValue.text = "---"
+        hrValue.setTextColor(Color.parseColor("#212121"))
+        alarmBanner.visibility = View.GONE
+        alarmActive = false
+        ui.removeCallbacks(alarmFlash)
+        leadText.text = "导联：--"
+        leadText.setTextColor(Color.parseColor("#444444"))
+        adcText.text = "ADC：--"
+        leadOffShown = false
+        ecgView.reset()
+    }
+
     private fun readLoop(input: InputStream) {
         val buf = ByteArray(256)
         val line = StringBuilder()
@@ -234,11 +278,62 @@ class MainActivity : Activity() {
     private fun handleLine(text: String) {
         if (text.isEmpty()) return
         val now = SystemClock.elapsedRealtime()
+
         if (text == "!") {
-            ecgView.addLeadOff(now)
+            ecgView.setLeadOff(now)
+            if (!leadOffShown) {
+                leadOffShown = true
+                ui.post {
+                    leadText.text = "导联：脱落"
+                    leadText.setTextColor(Color.parseColor("#E53935"))
+                }
+            }
+            return
+        }
+        if (text[0] == '#') {
+            handleStatus(text)
+            return
+        }
+
+        val value = text.toIntOrNull() ?: return
+        ecgView.addSample(value, now)
+        if (leadOffShown) {
+            leadOffShown = false
+            ui.post {
+                leadText.text = "导联：正常"
+                leadText.setTextColor(Color.parseColor("#444444"))
+            }
+        }
+        if (now - lastAdcUiMs >= 200L) {
+            lastAdcUiMs = now
+            ui.post { adcText.text = "ADC：$value" }
+        }
+    }
+
+    /** "#bpm,alarm" from the STM32: display only, no local judgement. */
+    private fun handleStatus(text: String) {
+        val parts = text.substring(1).split(",")
+        val hr = parts.getOrNull(0)?.toIntOrNull() ?: 0
+        val alarm = parts.getOrNull(1)?.toIntOrNull() ?: 0
+        ui.post {
+            hrValue.text = if (hr > 0) hr.toString() else "---"
+            setAlarm(alarm != 0)
+        }
+    }
+
+    /** Must run on the UI thread. */
+    private fun setAlarm(on: Boolean) {
+        if (on == alarmActive) return
+        alarmActive = on
+        if (on) {
+            hrValue.setTextColor(Color.parseColor("#E53935"))
+            alarmBanner.visibility = View.VISIBLE
+            ui.removeCallbacks(alarmFlash)
+            ui.postDelayed(alarmFlash, 400L)
         } else {
-            val value = text.toIntOrNull() ?: return
-            ecgView.addSample(value, now)
+            hrValue.setTextColor(Color.parseColor("#212121"))
+            alarmBanner.visibility = View.GONE
+            ui.removeCallbacks(alarmFlash)
         }
     }
 
